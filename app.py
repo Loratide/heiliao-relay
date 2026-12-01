@@ -1,4 +1,8 @@
-# Heiliao HLS relay v2.3: strips the fake JPEG prefix glued in front of each
+# v2.4: HTTPS fallback — bf.qugt.com's cert expired 2026-11-24, its TLS
+# handshake returns empty; plain HTTP on :80 still serves. fetch() now
+# tries plain HTTP first for that host, and any host whose HTTPS fails
+# is remembered and retried over HTTP automatically.
+# v2.3: strips the fake JPEG prefix glued in front of each
 # TS segment by the bf.qugt.com / bf.zsxsf.com CDN and re-serves clean HLS.
 # v2.2: persistent upstream connections (no per-segment TLS setup), an
 # in-memory segment cache (repeat / seek-back requests are instant), /s
@@ -47,12 +51,25 @@ def _conn(host, port, https):
         pool[key] = c
     return c
 
+# Hosts whose HTTPS is broken and must be fetched over plain HTTP.
+# bf.qugt.com: cert expired 2026-11-24, TLS handshake returns empty,
+# plain HTTP on :80 still serves (verified 2026-12-01). Other hosts are
+# added here automatically the first time their HTTPS fails.
+_http_only = {"bf.qugt.com"}
+
 def fetch(u, rng=None):
-    # returns an http.client response (streaming); follows redirects
+    # returns an http.client response (streaming); follows redirects.
+    # An https URL is retried over plain HTTP (port 80) when its HTTPS
+    # fails, and the host is remembered so later requests go direct.
     for hop in range(4):
         p = urllib.parse.urlparse(u)
         https = p.scheme == "https"
-        port = p.port or (443 if https else 80)
+        host = p.hostname
+        if https:
+            cands = [(False, 80), (True, p.port or 443)] if host in _http_only \
+                else [(True, p.port or 443), (False, 80)]
+        else:
+            cands = [(False, p.port or 80)]
         path = p.path or "/"
         if p.query:
             path += "?" + p.query
@@ -60,19 +77,24 @@ def fetch(u, rng=None):
         if rng:
             headers["Range"] = rng
         last = None
-        for attempt in range(2):
-            c = _conn(p.hostname, port, https)
-            try:
-                c.request("GET", path, headers=headers)
-                r = c.getresponse()
-                last = r
+        for (use_https, port) in cands:
+            for attempt in range(2):
+                c = _conn(host, port, use_https)
+                try:
+                    c.request("GET", path, headers=headers)
+                    r = c.getresponse()
+                    last = r
+                    break
+                except Exception:
+                    try: c.close()
+                    except Exception: pass
+                    pool = getattr(_local, "pool", {})
+                    pool.pop((host, port, use_https), None)
+                    last = None
+            if last is not None:
+                if not use_https and https:
+                    _http_only.add(host)
                 break
-            except Exception:
-                try: c.close()
-                except Exception: pass
-                pool = getattr(_local, "pool", {})
-                pool.pop((p.hostname, port, https), None)
-                last = None
         if last is None:
             raise IOError("upstream connect failed")
         if last.status in (301, 302, 303, 307, 308):
