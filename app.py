@@ -1,3 +1,6 @@
+# v2.5: /p playlist cache (5 min) — a VOD playlist is static but fetching
+# it from the origin costs 1.3-2.8s TTFB, which is most of the cold-start
+# wait; repeat /p requests for the same URL now return from memory.
 # v2.4: HTTPS fallback — bf.qugt.com's cert expired 2026-11-24, its TLS
 # handshake returns empty; plain HTTP on :80 still serves. fetch() now
 # tries plain HTTP first for that host, and any host whose HTTPS fails
@@ -12,7 +15,7 @@
 #   /p?u=<m3u8 url>  -> playlist with segment lines rewritten to /s?u=<seg url>
 #   /s?u=<seg url>   -> segment bytes starting at the first TS sync byte
 #   /health          -> ok
-import os, re, ssl, threading, http.client, urllib.parse
+import os, re, ssl, threading, http.client, urllib.parse, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UA = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15"}
@@ -26,6 +29,10 @@ SEG_MAX = 48 * 1024 * 1024
 LOCK = threading.Lock()
 PLAYLISTS = {}
 SEG_INDEX = {}
+# Rewritten /p playlist cache: {upstream url: (fetch time, body bytes, raw segment urls)}
+PL_CACHE = {}
+PL_TTL = 300
+PL_MAX = 16
 INFLIGHT = set()
 PREFETCH_SEM = threading.Semaphore(3)
 _local = threading.local()
@@ -131,6 +138,18 @@ def cache_put(u, data):
         SEG_ORDER.append(u)
         SEG_BYTES[0] += len(data)
 
+def _index_playlist(u, raw_segs):
+    # Record a playlist's segments for prefetch; shared by the /p fetch
+    # path and the /p cache-hit path.
+    with LOCK:
+        PLAYLISTS[u] = raw_segs
+        for i, su in enumerate(raw_segs):
+            SEG_INDEX[su] = (u, i)
+        while len(PLAYLISTS) > 4:
+            old_pl = next(iter(PLAYLISTS))
+            for su in PLAYLISTS.pop(old_pl):
+                SEG_INDEX.pop(su, None)
+
 def _prefetch_one(target):
     try:
         r = fetch(target)
@@ -218,6 +237,12 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, "text/plain", b"bad u")
         try:
             if q.path == "/p":
+                now = time.time()
+                with LOCK:
+                    hit = PL_CACHE.get(u)
+                if hit and now - hit[0] < PL_TTL:
+                    _index_playlist(u, hit[2])
+                    return self._send(200, "application/vnd.apple.mpegurl", hit[1])
                 r = fetch(u)
                 text = r.read().decode("utf-8", "replace")
                 out = []
@@ -247,15 +272,13 @@ class H(BaseHTTPRequestHandler):
                     else:
                         out.insert(0, "#EXT-X-PLAYLIST-TYPE:VOD")
                     out.append("#EXT-X-ENDLIST")
+                body = ("\n".join(out) + "\n").encode()
+                _index_playlist(u, raw_segs)
                 with LOCK:
-                    PLAYLISTS[u] = raw_segs
-                    for i, su in enumerate(raw_segs):
-                        SEG_INDEX[su] = (u, i)
-                    while len(PLAYLISTS) > 4:
-                        old_pl = next(iter(PLAYLISTS))
-                        for su in PLAYLISTS.pop(old_pl):
-                            SEG_INDEX.pop(su, None)
-                return self._send(200, "application/vnd.apple.mpegurl", ("\n".join(out) + "\n").encode())
+                    PL_CACHE[u] = (now, body, raw_segs)
+                    while len(PL_CACHE) > PL_MAX:
+                        PL_CACHE.pop(next(iter(PL_CACHE)))
+                return self._send(200, "application/vnd.apple.mpegurl", body)
             if q.path == "/s":
                 return self._seg(u)
             return self._send(404, "text/plain", b"not found")
